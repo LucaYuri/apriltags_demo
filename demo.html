@@ -1,0 +1,466 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>AprilTag Demo</title>
+    <style>
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+      body {
+        font-family: monospace;
+        background: #111;
+        color: #fff;
+      }
+
+      #controls {
+        padding: 12px;
+        background: #fff;
+        display: flex;
+        gap: 12px;
+        align-items: center;
+      }
+      #controls button {
+        padding: 8px 16px;
+        font-family: monospace;
+        font-size: 13px;
+        cursor: pointer;
+        background: #fff;
+        color: #111;
+        border: none;
+      }
+      #controls button.active {
+        background: #111;
+        color: #fff;
+      }
+      #controls span {
+        font-size: 13px;
+        color: #888;
+      }
+
+      #main {
+        display: flex;
+        height: calc(100vh - 48px);
+      }
+
+      /* left: kamera */
+      #left {
+        width: 50%;
+        position: relative;
+        background: #f5f5f5;
+        overflow: hidden;
+      }
+      #left video {
+        display: none;
+      }
+      #left canvas {
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+      }
+      #overlay-info {
+        position: absolute;
+        top: 8px;
+        left: 8px;
+        font-size: 13px;
+        background: rgba(0, 0, 0, 0.6);
+        padding: 6px 10px;
+        line-height: 1.8;
+      }
+
+      /* right: typo demo */
+      #right {
+        width: 50%;
+        background: #f5f5f5;
+        color: #111;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 40px;
+        gap: 20px;
+      }
+      #mode-label {
+        font-size: 13px;
+        text-transform: uppercase;
+        letter-spacing: 2px;
+        color: #111;
+      }
+      #demo-text {
+        font-size: 80px;
+        font-weight: 400;
+        line-height: 1;
+        text-align: center;
+        transition: all 0.1s;
+        font-family: "Arial", sans-serif;
+        color: #111;
+      }
+      #value-display {
+        font-size: 13px;
+        color: #111;
+        font-family: monospace;
+        text-align: center;
+        line-height: 1.8;
+      }
+      #no-tag-warning {
+        font-size: 13px;
+        color: #cc4444;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="controls">
+      <button id="btn-distance" class="active" onclick="setMode('distance')">
+        Abstand Tags
+      </button>
+      <button id="btn-camera" onclick="setMode('camera')">
+        Abstand Kamera
+      </button>
+      <button id="btn-rotation" onclick="setMode('rotation')">Rotation</button>
+      <span id="mode-desc">Tag 0 + Tag 1 gleichzeitig sichtbar</span>
+    </div>
+
+    <div id="main">
+      <div id="left">
+        <video id="webcam" playsinline autoplay></video>
+        <canvas id="canvas"></canvas>
+        <div id="overlay-info">keine Tags erkannt</div>
+      </div>
+
+      <div id="right">
+        <div id="mode-label">Abstand zwischen Tags</div>
+        <div id="demo-text">HGK</div>
+        <div id="value-display">–</div>
+        <div id="no-tag-warning"></div>
+      </div>
+    </div>
+
+    <!-- hidden grayscale canvas for apriltag detection -->
+    <canvas id="gray-canvas" style="display: none"></canvas>
+
+    <script type="module">
+      import * as Comlink from "./assets/comlink.mjs";
+
+      // ── state ──────────────────────────────────────────────────────────
+      let mode = "distance"; // 'distance' | 'camera' | 'rotation'
+      let detections = [];
+      let smoothCenters = {};
+      let smoothAngles = {};
+      let smoothWeight = 400;
+      let smoothSize = 80;
+      const alpha = 0.2;
+
+      // ── make setMode global so onclick="" works ────────────────────────
+      window.setMode = function (m) {
+        mode = m;
+        document
+          .querySelectorAll("#controls button")
+          .forEach((b) => b.classList.remove("active"));
+        document.getElementById("btn-" + m).classList.add("active");
+
+        const desc = {
+          distance: "Tag 0 + Tag 1 gleichzeitig sichtbar",
+          camera: "Tag 0 nah/fern zur Kamera bewegen",
+          rotation: "Tag 0 drehen",
+        };
+        const label = {
+          distance: "Abstand zwischen Tags",
+          camera: "Abstand zur Kamera",
+          rotation: "Rotation",
+        };
+        document.getElementById("mode-desc").textContent = desc[m];
+        document.getElementById("mode-label").textContent = label[m];
+      };
+
+      // ── smoothing helpers ──────────────────────────────────────────────
+      function smoothCenter(id, cur) {
+        if (!smoothCenters[id]) {
+          smoothCenters[id] = { x: cur.x, y: cur.y };
+          return cur;
+        }
+        smoothCenters[id].x = alpha * cur.x + (1 - alpha) * smoothCenters[id].x;
+        smoothCenters[id].y = alpha * cur.y + (1 - alpha) * smoothCenters[id].y;
+        return { ...smoothCenters[id] };
+      }
+      function smoothAngle(id, a) {
+        if (smoothAngles[id] == null) {
+          smoothAngles[id] = a;
+          return a;
+        }
+        smoothAngles[id] = alpha * a + (1 - alpha) * smoothAngles[id];
+        return smoothAngles[id];
+      }
+
+      // ── tag helpers ────────────────────────────────────────────────────
+
+      //die funktion wird für alli tags verwendet zum IDDD finde :)
+      function findTag(id) {
+        return detections.find((d) => d.id === id) || null;
+      }
+      function tagPixelWidth(det) {
+        const c0 = det.corners[0],
+          c1 = det.corners[1];
+        return Math.hypot(c1.x - c0.x, c1.y - c0.y);
+      }
+      function tagAngleDeg(det) {
+        const dx = det.corners[1].x - det.corners[0].x;
+        const dy = det.corners[1].y - det.corners[0].y;
+        return (Math.atan2(dy, dx) * 180) / Math.PI;
+      }
+      function distBetween(detA, detB) {
+        const sc_a = smoothCenter(detA.id, detA.center);
+        const sc_b = smoothCenter(detB.id, detB.center);
+        return Math.hypot(sc_a.x - sc_b.x, sc_a.y - sc_b.y);
+      }
+
+      // ── normalise helper ───────────────────────────────────────────────
+      function norm(val, min, max) {
+        let t = (val - min) / (max - min);
+        if (t < 0) t = 0;
+        if (t > 1) t = 1;
+        return t;
+      }
+
+      // ╔═══════════════════════════════════════════════════════════════╗
+      // ║                  RECHTE SEITE — TYPO OUTPUT                  ║
+      // ║   Alles was #demo-text, #value-display, #no-tag-warning      ║
+      // ║   verändert landet hier. Nichts anderes greift auf diese      ║
+      // ║   DOM-Elemente zu.                                            ║
+      // ╚═══════════════════════════════════════════════════════════════╝
+
+      function updateDemo() {
+        const demoText = document.getElementById("demo-text");
+        const valDisplay = document.getElementById("value-display");
+        const warning = document.getElementById("no-tag-warning");
+
+        demoText.style.transform = "";
+        demoText.style.opacity = 1;
+
+        // ── MODUS: Abstand zwischen Tags → font-size ──────────────────
+        if (mode === "distance") {
+          const tag0 = findTag(0);
+          const tag1 = findTag(1);
+
+          if (!tag0 || !tag1) {
+            warning.textContent = "Tag 0 und Tag 1 werden benötigt";
+            valDisplay.textContent = "–";
+            return; //stopt programmm, wenn tags nicht detected werde
+          }
+          warning.textContent = "";
+
+          const dist = distBetween(tag0, tag1);
+          const targetSize = 20 + norm(dist, 100, 500) * 180;
+          smoothSize = alpha * targetSize + (1 - alpha) * smoothSize;
+
+          // → OUTPUT
+          demoText.style.fontSize = smoothSize + "px";
+          demoText.style.fontWeight = 400;
+          valDisplay.textContent =
+            "Abstand: " +
+            Math.round(dist) +
+            "px\nfont-size: " +
+            Math.round(smoothSize) +
+            "px";
+        }
+
+        // ── MODUS: Abstand zur Kamera → font-size ─────────────────────
+        else if (mode === "camera") {
+          const tag0 = findTag(0);
+
+          if (!tag0) {
+            warning.textContent = "Tag 0 wird benötigt";
+            valDisplay.textContent = "–";
+            return;
+          }
+          warning.textContent = "";
+
+          const pxWidth = tagPixelWidth(tag0);
+          const targetSize = 20 + norm(pxWidth, 20, 200) * 120;
+          smoothSize = alpha * targetSize + (1 - alpha) * smoothSize;
+
+          // → OUTPUT
+          demoText.style.fontSize = smoothSize + "px";
+          demoText.style.fontWeight = 400;
+          valDisplay.textContent =
+            "Tag-Breite: " +
+            Math.round(pxWidth) +
+            "px\nfont-size: " +
+            Math.round(smoothSize) +
+            "px";
+        }
+
+        // ── MODUS: Rotation → rotate() ────────────────────────────────
+        else if (mode === "rotation") {
+          const tag0 = findTag(0);
+
+          if (!tag0) {
+            warning.textContent = "Tag 0 wird benötigt";
+            valDisplay.textContent = "–";
+            return;
+          }
+          warning.textContent = "";
+
+          const angle = smoothAngle(0, tagAngleDeg(tag0));
+
+          // → OUTPUT
+          demoText.style.fontSize = "80px";
+          demoText.style.fontWeight = 400;
+          demoText.style.transform = "rotate(" + angle + "deg)";
+          valDisplay.textContent = "Winkel: " + angle.toFixed(1) + "°";
+        }
+      }
+
+      // ╚═══════════════════════════════════════════════════════════════╝
+
+      // ── draw camera feed + tag overlays ───────────────────────────────
+      function drawFrame(ctx, video) {
+        const canvas = ctx.canvas;
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        ctx.drawImage(video, 0, 0);
+
+        detections.forEach((det) => {
+          const sc = smoothCenter(det.id, det.center);
+
+          // border
+          ctx.beginPath();
+          ctx.lineWidth = 3;
+          ctx.strokeStyle = "#ffffff";
+          ctx.moveTo(det.corners[0].x, det.corners[0].y);
+          ctx.lineTo(det.corners[1].x, det.corners[1].y);
+          ctx.lineTo(det.corners[2].x, det.corners[2].y);
+          ctx.lineTo(det.corners[3].x, det.corners[3].y);
+          ctx.closePath();
+          ctx.stroke();
+
+          // ID label
+          ctx.font = "bold 32px monospace";
+          ctx.fillStyle = "#ffffff";
+          ctx.textAlign = "center";
+          ctx.fillText("ID " + det.id, sc.x, sc.y + 10);
+
+          // angle arrow for rotation mode
+          if (mode === "rotation") {
+            const a = smoothAngle(det.id, tagAngleDeg(det));
+            const rad = (a * Math.PI) / 180;
+            const len = 50;
+            const x2 = sc.x + len * Math.cos(rad);
+            const y2 = sc.y + len * Math.sin(rad);
+            ctx.beginPath();
+            ctx.moveTo(sc.x, sc.y);
+            ctx.lineTo(x2, y2);
+            ctx.strokeStyle = "#ffffff";
+            ctx.lineWidth = 2;
+            ctx.stroke();
+            ctx.fillStyle = "#ffffff";
+            ctx.font = "14px monospace";
+            ctx.fillText(a.toFixed(0) + "°", sc.x, sc.y - 18);
+          }
+
+          // distance line between tag 0 and tag 1 for distance mode
+          if (mode === "distance") {
+            const tag0 = findTag(0);
+            const tag1 = findTag(1);
+            if (tag0 && tag1 && det.id === 0) {
+              const sc0 = smoothCenter(tag0.id, tag0.center);
+              const sc1 = smoothCenter(tag1.id, tag1.center);
+              ctx.beginPath();
+              ctx.moveTo(sc0.x, sc0.y);
+              ctx.lineTo(sc1.x, sc1.y);
+              ctx.strokeStyle = "#ffffff";
+              ctx.lineWidth = 2;
+              ctx.setLineDash([6, 4]);
+              ctx.stroke();
+              ctx.setLineDash([]);
+              const mx = (sc0.x + sc1.x) / 2;
+              const my = (sc0.y + sc1.y) / 2;
+              const d = Math.round(Math.hypot(sc1.x - sc0.x, sc1.y - sc0.y));
+              ctx.fillStyle = "#ffffff";
+              ctx.font = "13px monospace";
+              ctx.fillText(d + "px", mx, my - 8);
+            }
+          }
+
+          // camera mode: show tag pixel width bar
+          if (mode === "camera" && det.id === 0) {
+            const w = Math.round(tagPixelWidth(det));
+            ctx.fillStyle = "#ffffff";
+            ctx.font = "13px monospace";
+            ctx.textAlign = "center";
+            ctx.fillText("Breite: " + w + "px", sc.x, sc.y + 30);
+          }
+        });
+
+        // overlay info top-left
+        const info = document.getElementById("overlay-info");
+        if (detections.length === 0) {
+          info.textContent = "keine Tags erkannt";
+        } else {
+          info.textContent = detections.map((d) => "Tag " + d.id).join("  ");
+        }
+      }
+
+      // ── main loop ─────────────────────────────────────────────────────
+      async function processFrame(apriltag, video, canvas, grayCanvas) {
+        const ctx = canvas.getContext("2d");
+        const gctx = grayCanvas.getContext("2d");
+
+        grayCanvas.width = video.videoWidth;
+        grayCanvas.height = video.videoHeight;
+        gctx.drawImage(video, 0, 0);
+
+        let imgData = gctx.getImageData(
+          0,
+          0,
+          grayCanvas.width,
+          grayCanvas.height,
+        );
+        let pixels = imgData.data;
+        let gray = new Uint8Array(grayCanvas.width * grayCanvas.height);
+
+        for (let i = 0, j = 0; i < pixels.length; i += 4, j++) {
+          gray[j] = Math.round((pixels[i] + pixels[i + 1] + pixels[i + 2]) / 3);
+        }
+
+        detections = await apriltag.detect(
+          gray,
+          grayCanvas.width,
+          grayCanvas.height,
+        );
+
+        drawFrame(ctx, video);
+        updateDemo();
+
+        window.requestAnimationFrame(() =>
+          processFrame(apriltag, video, canvas, grayCanvas),
+        );
+      }
+
+      // ── init ──────────────────────────────────────────────────────────
+      async function init() {
+        // camera
+        const video = document.getElementById("webcam");
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: true,
+        });
+        video.srcObject = stream;
+        await new Promise((r) => (video.onloadedmetadata = r));
+
+        // apriltag wasm
+        const Apriltag = Comlink.wrap(new Worker("./assets/apriltag.js"));
+        const apriltag = await new Apriltag(Comlink.proxy(() => {}));
+
+        const canvas = document.getElementById("canvas");
+        const grayCanvas = document.getElementById("gray-canvas");
+
+        window.requestAnimationFrame(() =>
+          processFrame(apriltag, video, canvas, grayCanvas),
+        );
+      }
+
+      init().catch((e) => console.error(e));
+    </script>
+  </body>
+</html>
